@@ -257,16 +257,44 @@ def fill_pdf(src, out, values, overwrite, filled):
     fields = reader.get_fields() or {}
     if not fields:
         sys.exit("이 PDF에는 입력 필드가 없어 칸을 채울 수 없습니다. docx·hwpx 등 원본 파일을 올려 주세요.")
+    # 표준 PDF 글꼴은 한글을 못 그리므로, 맑은 고딕으로 값을 페이지에 직접 찍고 채운 필드는 제거(평탄화)한다.
+    import io, os
+    from reportlab.pdfgen import canvas
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    fdir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    pdfmetrics.registerFont(TTFont("KR", str(fdir / "malgun.ttf")))
     writer = PdfWriter(); writer.append(reader)
-    upd = {}
-    for name, f in fields.items():
-        label = f.get("/TU") or name
-        v = values.get(norm(label)) or values.get(norm(name))
-        if v and (overwrite or not f.get("/V")):
-            upd[name] = v; filled.append(str(label))
     for page in writer.pages:
-        writer.update_page_form_field_values(page, upd, auto_regenerate=False)
-    writer.set_need_appearances_writer(True)
+        annots = page.get("/Annots")
+        if not annots:
+            continue
+        w, h = float(page.mediabox.width), float(page.mediabox.height)
+        buf = io.BytesIO(); c = canvas.Canvas(buf, pagesize=(w, h)); drew = False
+        keep = []
+        for ref in annots:
+            a = ref.get_object()
+            name = a.get("/T") or (a.get("/Parent") or {}).get("/T")
+            if a.get("/Subtype") != "/Widget" or name is None:
+                keep.append(ref); continue
+            label = a.get("/TU") or name
+            v = values.get(norm(label)) or values.get(norm(name))
+            if not v or (a.get("/V") and not overwrite):
+                keep.append(ref); continue
+            x1, y1, x2, y2 = [float(n) for n in a["/Rect"]]
+            size = min(11, (y2 - y1) * 0.6)
+            c.setFont("KR", size); c.drawString(x1 + 3, y1 + (y2 - y1 - size) / 2 + 1, v)
+            drew = True; filled.append(str(label))
+        if drew:
+            c.save(); buf.seek(0)
+            page.merge_page(PdfReader(buf).pages[0])
+            from pypdf.generic import ArrayObject, NameObject
+            page[NameObject("/Annots")] = ArrayObject(keep)
+    if "/AcroForm" in writer._root_object:
+        live = {id(r.get_object()) for p in writer.pages for r in (p.get("/Annots") or [])}
+        af = writer._root_object["/AcroForm"]
+        from pypdf.generic import ArrayObject, NameObject
+        af[NameObject("/Fields")] = ArrayObject([f for f in af.get("/Fields", []) if id(f.get_object()) in live])
     with open(out, "wb") as fh:
         writer.write(fh)
 
